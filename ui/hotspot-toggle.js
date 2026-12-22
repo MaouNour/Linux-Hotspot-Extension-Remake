@@ -63,6 +63,21 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
                 if (isOpen)
                     this._syncStatus();
             });
+        // keep on/off up to date while the menus are closed
+        this._pollStatus();
+        this._pollTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
+            this._pollStatus();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+    _pollStatus() {
+        // exit code 0 = online, so success means the hotspot is on
+        this.runCommand(['status', '--quiet'], online => {
+            if (this._destroyed)
+                return;
+            this.checked = online;
+            this.subtitle = online ? _('On') : _('Off');
+        });
     }
     _syncStatus() {
         if (this._refreshing)
@@ -70,7 +85,7 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
         this._refreshing = true;
         this.runCommand(['info', '--json', '--once'], (success, output) => {
             this._refreshing = false;
-            if (!success)
+            if (!success || this._destroyed)
                 return;
             try {
                 const info = JSON.parse(output);
@@ -92,9 +107,10 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
     }
     _updateDevices(devices) {
         const current = new Set(devices.map(device => device.mac));
+        const blocked = this._readBlocklist();
         for (const [mac, entry] of this._devices) {
             if (!current.has(mac)) {
-                this._deviceSection.removeMenuItem(entry.item);
+                entry.item.destroy();
                 this._devices.delete(mac);
             }
         }
@@ -113,11 +129,17 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
                     row.reactive = false;
                     item.menu.addMenuItem(row);
                 }
-                entry = { item, details };
+                const blockButton = this._createBlockButton(device.mac);
+                // just before the expand arrow
+                item.insert_child_at_index(blockButton, item.get_n_children() - 1);
+                entry = { item, details, blockButton };
                 this._devices.set(device.mac, entry);
                 this._deviceSection.addMenuItem(item);
             }
-            entry.item.label.text = device.name || device.mac;
+            const isBlocked = blocked.has(device.mac);
+            const name = device.name || device.mac;
+            entry.item.label.text = isBlocked ? `${name} (blocked)` : name;
+            entry.blockButton.visible = !isBlocked;
             const values = [
                 `IP: ${device.ip || '—'}`,
                 `MAC: ${device.mac}`,
@@ -128,6 +150,37 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
             entry.details.forEach((row, i) => {
                 row.label.text = values[i];
             });
+        }
+    }
+    _createBlockButton(mac) {
+        const button = new St.Button({
+            style_class: 'icon-button',
+            can_focus: true,
+            accessible_name: _('Block device'),
+            child: new St.Icon({
+                icon_name: 'window-close-symbolic',
+                icon_size: 16,
+            }),
+        });
+        button.connect('clicked', () => {
+            this.runCommand(['block', mac], (success, _output, error) => {
+                if (this._destroyed)
+                    return;
+                if (success)
+                    this._syncStatus();
+                else
+                    Main.notify(_('Could not block device'), error);
+            });
+        });
+        return button;
+    }
+    _readBlocklist() {
+        try {
+            const [, bytes] = GLib.file_get_contents('/etc/hotspot-toggle/block.list');
+            return new Set(new TextDecoder().decode(bytes).split('\n'));
+        }
+        catch {
+            return new Set(); // nothing blocked yet
         }
     }
     _formatBytes(bytes = 0) {
@@ -155,6 +208,11 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
         });
     }
     destroy() {
+        this._destroyed = true;
+        if (this._pollTimer) {
+            GLib.source_remove(this._pollTimer);
+            this._pollTimer = 0;
+        }
         if (this._refreshTimer) {
             GLib.source_remove(this._refreshTimer);
             this._refreshTimer = 0;
@@ -184,17 +242,26 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
 export const HotspotIndicator = GObject.registerClass(class HotspotIndicator extends QuickSettings.SystemIndicator {
     constructor(extensionObject) {
         //The default indicator from the gjs doc i will be using it to add indicator near the wifi in the next update 
-        //TODO make idicator shows hotspot icon only when hotspot is on
         super();
         this._indicator = this._addIndicator();
-        this._indicator.icon_name = 'selection-mode-symbolic';
+        this._indicator.icon_name = 'network-wireless-hotspot-symbolic';
         this._settings = extensionObject.getSettings();
-        this._settings.bind('hotspot-quickmenu-enabled', this._indicator, 'visible', Gio.SettingsBindFlags.DEFAULT);
-        this.quickSettingsItems.push(new HotspotMenuToggle(extensionObject));
+        const toggle = new HotspotMenuToggle(extensionObject);
+        this.quickSettingsItems.push(toggle);
+        // show the icon only while the hotspot is on (and enabled in prefs)
+        const updateIcon = () => {
+            this._indicator.visible = toggle.checked &&
+                this._settings.get_boolean('hotspot-quickmenu-enabled');
+        };
+        toggle.connect('notify::checked', updateIcon);
+        this._settingsChangedId = this._settings.connect('changed::hotspot-quickmenu-enabled', updateIcon);
+        updateIcon();
     }
     destroy() {
-        if (this._indicator)
-            Gio.Settings.unbind(this._indicator, 'visible');
+        if (this._settingsChangedId) {
+            this._settings.disconnect(this._settingsChangedId);
+            this._settingsChangedId = 0;
+        }
         this.quickSettingsItems.forEach(item => item.destroy());
         this.quickSettingsItems = [];
         this._settings = null;
