@@ -65,10 +65,14 @@ const HotspotMenuToggle = GObject.registerClass(class HotspotMenuToggle extends 
             });
         // keep on/off up to date while the menus are closed
         this._pollStatus();
-        this._pollTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 5, () => {
-            this._pollStatus();
-            return GLib.SOURCE_CONTINUE;
-        });
+        /*          this._pollTimer = GLib.timeout_add_seconds(
+                      GLib.PRIORITY_DEFAULT,
+                      5,
+                      () => {
+                          this._pollStatus();
+                          return GLib.SOURCE_CONTINUE;
+                      }
+                  );*/
     }
     _pollStatus() {
         // exit code 0 = online, so success means the hotspot is on
